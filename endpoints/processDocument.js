@@ -1,156 +1,369 @@
 const fs = require("fs");
 const path = require("path");
 const axios = require("axios");
+const pdf = require("pdf-parse");
+const xlsx = require("xlsx");
+const mammoth = require("mammoth");
+const Tesseract = require("tesseract.js");
+const csv = require("csv-parser");
 
-const DOCUMENT_PATH = path.join(__dirname, "..", "upload", "pasted_content.txt");
+const UPLOAD_DIR = path.join(__dirname, "..", "upload");
 
 /**
- * Read document content from file
+ * Get all files from upload directory
  */
-async function getDocumentContent() {
+function getAllUploadedFiles() {
+  if (!fs.existsSync(UPLOAD_DIR)) {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    console.log("Created upload directory");
+    return [];
+  }
+  
+  const files = fs.readdirSync(UPLOAD_DIR).filter(file => {
+    const ext = path.extname(file).toLowerCase();
+    return ['.txt', '.pdf', '.xlsx', '.xls', '.docx', '.csv', '.png', '.jpg', '.jpeg'].includes(ext);
+  });
+  
+  return files.map(file => path.join(UPLOAD_DIR, file));
+}
+
+/**
+ * Extract text from PDF
+ */
+async function extractFromPDF(filePath) {
   try {
-    if (!fs.existsSync(DOCUMENT_PATH)) {
-      console.error(`Document not found at: ${DOCUMENT_PATH}`);
-      console.log("Please create the file and add your content.");
-      return null;
-    }
-    
-    const content = fs.readFileSync(DOCUMENT_PATH, "utf8");
-    
-    if (!content || content.trim().length === 0) {
-      console.error("Document is empty. Please add content to the file.");
-      return null;
-    }
-    
-    console.log(`Successfully read document: ${content.length} characters`);
-    return content;
+    console.log(`  📄 Extracting PDF: ${path.basename(filePath)}`);
+    const dataBuffer = fs.readFileSync(filePath);
+    const data = await pdf(dataBuffer);
+    return {
+      text: data.text,
+      pages: data.numpages,
+      source: path.basename(filePath)
+    };
   } catch (error) {
-    console.error("Error reading document:", error.message);
+    console.error(`  ❌ Failed to extract PDF: ${error.message}`);
     return null;
   }
 }
 
 /**
- * Split document into chunks with overlap for better context
+ * Extract text from Excel/CSV files
  */
-function chunkDocument(text, chunkSize = 1000, overlap = 200) {
-  const chunks = [];
-  let i = 0;
-  
-  while (i < text.length) {
-    const end = Math.min(i + chunkSize, text.length);
-    let chunk = text.substring(i, end);
+async function extractFromExcel(filePath) {
+  try {
+    console.log(`  📊 Extracting Excel: ${path.basename(filePath)}`);
+    const workbook = xlsx.readFile(filePath);
+    let text = "";
     
-    chunk = chunk.trim();
+    workbook.SheetNames.forEach(sheetName => {
+      const sheet = workbook.Sheets[sheetName];
+      const data = xlsx.utils.sheet_to_json(sheet, { header: 1 });
+      
+      text += `\n\n[Sheet: ${sheetName}]\n`;
+      data.forEach(row => {
+        text += row.join(" | ") + "\n";
+      });
+    });
     
-    if (chunk.length > 0) {
-      chunks.push(chunk);
-    }
-    
-    i += chunkSize - overlap;
-    
-    if (i >= text.length) break;
+    return {
+      text: text,
+      sheets: workbook.SheetNames.length,
+      source: path.basename(filePath)
+    };
+  } catch (error) {
+    console.error(`  ❌ Failed to extract Excel: ${error.message}`);
+    return null;
   }
-  
-  console.log(`Created ${chunks.length} chunks from document`);
-  return chunks;
 }
 
 /**
- * Generate embeddings using Jina AI (FREE, no API key needed for basic usage)
- * Alternative: Use Groq embeddings or simple TF-IDF for completely free solution
+ * Extract text from Word document
  */
-async function generateEmbeddings(textChunks) {
+async function extractFromWord(filePath) {
+  try {
+    console.log(`  📝 Extracting Word: ${path.basename(filePath)}`);
+    const result = await mammoth.extractRawText({ path: filePath });
+    return {
+      text: result.value,
+      source: path.basename(filePath)
+    };
+  } catch (error) {
+    console.error(`  ❌ Failed to extract Word: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Extract text from CSV
+ */
+async function extractFromCSV(filePath) {
+  return new Promise((resolve, reject) => {
+    console.log(`  📋 Extracting CSV: ${path.basename(filePath)}`);
+    const results = [];
+    
+    fs.createReadStream(filePath)
+      .pipe(csv())
+      .on('data', (data) => results.push(data))
+      .on('end', () => {
+        let text = "CSV Data:\n\n";
+        
+        if (results.length > 0) {
+          // Headers
+          text += Object.keys(results[0]).join(" | ") + "\n";
+          text += "-".repeat(80) + "\n";
+          
+          // Rows
+          results.forEach(row => {
+            text += Object.values(row).join(" | ") + "\n";
+          });
+        }
+        
+        resolve({
+          text: text,
+          rows: results.length,
+          source: path.basename(filePath)
+        });
+      })
+      .on('error', (error) => {
+        console.error(`  ❌ Failed to extract CSV: ${error.message}`);
+        resolve(null);
+      });
+  });
+}
+
+/**
+ * Extract text from Image using OCR
+ */
+async function extractFromImage(filePath) {
+  try {
+    console.log(`  🖼️  Extracting Image (OCR): ${path.basename(filePath)}`);
+    console.log("     (This may take 10-30 seconds...)");
+    
+    const result = await Tesseract.recognize(filePath, 'eng', {
+      logger: m => {
+        if (m.status === 'recognizing text') {
+          process.stdout.write(`\r     Progress: ${Math.round(m.progress * 100)}%`);
+        }
+      }
+    });
+    
+    console.log("\n     ✓ OCR complete");
+    
+    return {
+      text: result.data.text,
+      confidence: result.data.confidence,
+      source: path.basename(filePath)
+    };
+  } catch (error) {
+    console.error(`  ❌ Failed to extract Image: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Extract text from plain text file
+ */
+async function extractFromText(filePath) {
+  try {
+    console.log(`  📄 Reading Text: ${path.basename(filePath)}`);
+    const text = fs.readFileSync(filePath, 'utf8');
+    return {
+      text: text,
+      source: path.basename(filePath)
+    };
+  } catch (error) {
+    console.error(`  ❌ Failed to read Text: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Route to appropriate extractor based on file extension
+ */
+async function extractTextFromFile(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  
+  switch (ext) {
+    case '.pdf':
+      return await extractFromPDF(filePath);
+    case '.xlsx':
+    case '.xls':
+      return await extractFromExcel(filePath);
+    case '.docx':
+      return await extractFromWord(filePath);
+    case '.csv':
+      return await extractFromCSV(filePath);
+    case '.png':
+    case '.jpg':
+    case '.jpeg':
+      return await extractFromImage(filePath);
+    case '.txt':
+      return await extractFromText(filePath);
+    default:
+      console.warn(`  ⚠️  Unsupported file type: ${ext}`);
+      return null;
+  }
+}
+
+/**
+ * Process all uploaded documents
+ */
+async function getAllDocumentContent() {
+  const files = getAllUploadedFiles();
+  
+  if (files.length === 0) {
+    console.error("No documents found in upload/ directory");
+    console.log("Please add documents: PDF, Excel, Word, CSV, or images");
+    return [];
+  }
+  
+  console.log(`\nFound ${files.length} document(s) to process:\n`);
+  
+  const allContent = [];
+  
+  for (const file of files) {
+    const extracted = await extractTextFromFile(file);
+    
+    if (extracted && extracted.text && extracted.text.trim().length > 0) {
+      allContent.push({
+        source: extracted.source,
+        text: extracted.text,
+        metadata: {
+          pages: extracted.pages,
+          sheets: extracted.sheets,
+          rows: extracted.rows,
+          confidence: extracted.confidence
+        }
+      });
+      console.log(`  ✓ Extracted ${extracted.text.length} characters\n`);
+    }
+  }
+  
+  return allContent;
+}
+
+/**
+ * Chunk documents with source tracking
+ */
+function chunkDocuments(documents, chunkSize = 1000, overlap = 200) {
+  const allChunks = [];
+  
+  documents.forEach(doc => {
+    const text = doc.text;
+    let i = 0;
+    
+    while (i < text.length) {
+      const end = Math.min(i + chunkSize, text.length);
+      let chunk = text.substring(i, end).trim();
+      
+      if (chunk.length > 0) {
+        allChunks.push({
+          text: chunk,
+          source: doc.source,
+          metadata: doc.metadata
+        });
+      }
+      
+      i += chunkSize - overlap;
+      if (i >= text.length) break;
+    }
+  });
+  
+  console.log(`\nCreated ${allChunks.length} chunks from all documents`);
+  return allChunks;
+}
+
+/**
+ * Generate embeddings with Jina AI (FREE)
+ */
+async function generateEmbeddings(chunks) {
   const embeddings = [];
   
   try {
-    console.log(`Generating embeddings for ${textChunks.length} chunks...`);
+    console.log(`\nGenerating embeddings for ${chunks.length} chunks...`);
     
-    // Using Jina AI's free embedding API (no auth required for basic usage)
-    // You can also use: nomic-ai, mixedbread-ai, or simple TF-IDF
+    // Process in batches of 10 to avoid rate limits
+    const batchSize = 10;
     
-    for (let i = 0; i < textChunks.length; i++) {
-      const chunk = textChunks[i];
-      console.log(`Processing chunk ${i + 1}/${textChunks.length}`);
+    for (let i = 0; i < chunks.length; i += batchSize) {
+      const batch = chunks.slice(i, i + batchSize);
+      const batchTexts = batch.map(c => c.text);
+      
+      console.log(`  Batch ${Math.floor(i/batchSize) + 1}/${Math.ceil(chunks.length/batchSize)}`);
       
       try {
-        // Using Jina AI v2 embeddings (free, 8192 dimensions)
         const response = await axios.post(
           'https://api.jina.ai/v1/embeddings',
           {
             model: 'jina-embeddings-v2-base-en',
-            input: [chunk]
+            input: batchTexts
           },
           {
-            headers: {
-              'Content-Type': 'application/json',
-              // Jina allows anonymous requests with rate limits
-              // For production, get free API key from: https://jina.ai/
-            }
+            headers: { 'Content-Type': 'application/json' }
           }
         );
         
-        embeddings.push({
-          text: chunk,
-          embedding: response.data.data[0].embedding,
-        });
+        for (let j = 0; j < batch.length; j++) {
+          embeddings.push({
+            text: batch[j].text,
+            source: batch[j].source,
+            metadata: batch[j].metadata,
+            embedding: response.data.data[j].embedding
+          });
+        }
         
-        // Small delay to respect rate limits
-        await new Promise(resolve => setTimeout(resolve, 100));
+        await new Promise(resolve => setTimeout(resolve, 200));
         
       } catch (error) {
-        console.warn(`Failed to embed chunk ${i + 1}, using fallback method`);
-        // Fallback: Simple word frequency vector (TF-IDF like)
-        const embedding = createSimpleEmbedding(chunk);
-        embeddings.push({
-          text: chunk,
-          embedding: embedding,
-        });
+        console.warn(`  ⚠️  Batch failed, using fallback...`);
+        
+        for (const chunk of batch) {
+          embeddings.push({
+            text: chunk.text,
+            source: chunk.source,
+            metadata: chunk.metadata,
+            embedding: createSimpleEmbedding(chunk.text)
+          });
+        }
       }
     }
     
-    console.log(`Successfully generated ${embeddings.length} embeddings`);
+    console.log(`✅ Generated ${embeddings.length} embeddings\n`);
     return embeddings;
     
   } catch (error) {
     console.error("Error generating embeddings:", error.message);
-    console.log("💡 Falling back to simple embedding method...");
-    
-    // Fallback: Use simple word-based embeddings
-    return textChunks.map(chunk => ({
-      text: chunk,
-      embedding: createSimpleEmbedding(chunk)
+    return chunks.map(chunk => ({
+      text: chunk.text,
+      source: chunk.source,
+      metadata: chunk.metadata,
+      embedding: createSimpleEmbedding(chunk.text)
     }));
   }
 }
 
 /**
- * Create simple embedding based on word frequencies (fallback method)
- * This is a basic TF-IDF-like approach that works offline
+ * Fallback: Simple embedding
  */
 function createSimpleEmbedding(text, dimensions = 384) {
-  // Normalize text
   const words = text.toLowerCase()
     .replace(/[^\w\s]/g, ' ')
     .split(/\s+/)
-    .filter(w => w.length > 2); // Remove short words
+    .filter(w => w.length > 2);
   
-  // Create a hash-based embedding
   const embedding = new Array(dimensions).fill(0);
   
   words.forEach(word => {
-    // Simple hash function to map words to dimensions
     let hash = 0;
     for (let i = 0; i < word.length; i++) {
       hash = ((hash << 5) - hash) + word.charCodeAt(i);
-      hash = hash & hash; // Convert to 32-bit integer
+      hash = hash & hash;
     }
     
     const index = Math.abs(hash) % dimensions;
     embedding[index] += 1;
   });
   
-  // Normalize the vector
   const magnitude = Math.sqrt(embedding.reduce((sum, val) => sum + val * val, 0));
   if (magnitude > 0) {
     for (let i = 0; i < embedding.length; i++) {
@@ -162,35 +375,47 @@ function createSimpleEmbedding(text, dimensions = 384) {
 }
 
 /**
- * Main function to process document and generate embeddings
+ * Main function
  */
 async function processAndEmbedDocument() {
-  console.log("=".repeat(60));
-  console.log("Starting document processing...");
-  console.log("=".repeat(60));
+  console.log("=".repeat(70));
+  console.log("📚 STOCK MARKET RAG - MULTI-DOCUMENT PROCESSOR");
+  console.log("=".repeat(70));
   
-  const documentContent = await getDocumentContent();
-  if (!documentContent) {
-    console.error("❌ Could not read document content. Exiting.");
+  // Extract all documents
+  const documents = await getAllDocumentContent();
+  
+  if (documents.length === 0) {
+    console.error("\n❌ No valid documents found!");
+    console.log("\n💡 Add documents to the upload/ folder:");
+    console.log("   - PDF files (.pdf)");
+    console.log("   - Excel files (.xlsx, .xls)");
+    console.log("   - Word documents (.docx)");
+    console.log("   - CSV files (.csv)");
+    console.log("   - Images (.png, .jpg)\n");
     return [];
   }
   
-  const chunks = chunkDocument(documentContent);
+  console.log(`\n✅ Successfully extracted ${documents.length} document(s)`);
+  
+  // Chunk documents
+  const chunks = chunkDocuments(documents);
+  
   if (chunks.length === 0) {
-    console.error("❌ No chunks created from document. Exiting.");
+    console.error("❌ No chunks created!");
     return [];
   }
   
-  try {
-    const embeddedChunks = await generateEmbeddings(chunks);
-    console.log("✅ Document processing complete!");
-    console.log("=".repeat(60));
-    return embeddedChunks;
-    
-  } catch (error) {
-    console.error("❌ Failed to generate embeddings:", error.message);
-    return [];
-  }
+  // Generate embeddings
+  const embeddedChunks = await generateEmbeddings(chunks);
+  
+  console.log("=".repeat(70));
+  console.log("✅ PROCESSING COMPLETE!");
+  console.log(`   Documents: ${documents.length}`);
+  console.log(`   Chunks: ${embeddedChunks.length}`);
+  console.log("=".repeat(70));
+  
+  return embeddedChunks;
 }
 
-module.exports = { processAndEmbedDocument };
+module.exports = { processAndEmbedDocument, getAllUploadedFiles };
